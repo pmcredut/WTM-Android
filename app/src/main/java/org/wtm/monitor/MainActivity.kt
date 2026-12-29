@@ -1,3 +1,8 @@
+
+
+
+
+
 package org.wtm.monitor
 
 import android.app.Activity
@@ -8,11 +13,19 @@ import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
 import android.view.View
 import android.view.WindowInsets
+import android.view.MotionEvent
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.content.Intent
+import android.net.Uri
 import org.json.JSONObject
+import org.maplibre.android.MapLibre
+import org.maplibre.android.camera.CameraPosition
+import org.maplibre.android.geometry.LatLng
+import org.maplibre.android.maps.MapView
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -29,6 +42,7 @@ class MainActivity : Activity() {
     private lateinit var scoreNote: TextView
     private lateinit var feed: LinearLayout
     private lateinit var refreshButton: Button
+    private lateinit var mapView: MapView
 
     private var allEvents = mutableListOf<Event>()
     private var selectedRegion = "Весь мир"
@@ -58,11 +72,12 @@ class MainActivity : Activity() {
             window.isStatusBarContrastEnforced = false
         }
 
-        buildUi()
+        MapLibre.getInstance(this)
+        buildUi(savedInstanceState)
         refresh()
     }
 
-    private fun buildUi() {
+    private fun buildUi(savedInstanceState: Bundle?) {
 
         val page = ScrollView(this).apply {
             setBackgroundColor(bg)
@@ -77,47 +92,26 @@ class MainActivity : Activity() {
         page.addView(root)
         setContentView(page)
 
-        // Android Safe Area
         if (android.os.Build.VERSION.SDK_INT >= 30) {
             page.setOnApplyWindowInsetsListener { view, insets ->
                 val bars = insets.getInsets(
                     WindowInsets.Type.systemBars()
                 )
-
-                view.setPadding(
-                    0,
-                    bars.top,
-                    0,
-                    bars.bottom
-                )
-
+                view.setPadding(0, bars.top, 0, bars.bottom)
                 insets
             }
         }
 
-        // HEADER
-        root.addView(
-            text("WTM", 25, Color.WHITE, true)
-        )
+        root.addView(text("WTM", 25, Color.WHITE, true))
 
         root.addView(
-            text(
-                "WORLD TENSION MONITOR",
-                10,
-                accent,
-                true
-            ).apply {
+            text("WORLD TENSION MONITOR", 10, accent, true).apply {
                 setPadding(0, dp(3), 0, dp(8))
             }
         )
 
         root.addView(
-            text(
-                "Мировая обстановка",
-                23,
-                Color.WHITE,
-                true
-            ).apply {
+            text("Мировая обстановка", 23, Color.WHITE, true).apply {
                 setPadding(0, dp(12), 0, dp(4))
             }
         )
@@ -125,48 +119,53 @@ class MainActivity : Activity() {
         root.addView(
             text(
                 "Мониторинг открытых международных публикаций",
-                13,
-                muted,
-                false
+                13, muted, false
             )
         )
 
-        // MAP PLACEHOLDER
-        val map = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            background = rounded(
-                Color.rgb(15, 28, 44),
-                dp(18)
-            )
-            setPadding(dp(15), dp(25), dp(15), dp(25))
+        // WORLD MAP
+        val mapContainer = FrameLayout(this).apply {
+            background = rounded(Color.rgb(15, 28, 44), dp(18))
+            clipToOutline = true
         }
 
         root.addView(
-            map,
-            LinearLayout.LayoutParams(
-                -1,
-                dp(190)
-            ).apply {
+            mapContainer,
+            LinearLayout.LayoutParams(-1, dp(230)).apply {
                 topMargin = dp(20)
             }
         )
 
-        map.addView(
-            text("WORLD MAP", 12, accent, true)
+        mapView = MapView(this)
+
+        mapContainer.addView(
+            mapView,
+            FrameLayout.LayoutParams(-1, -1)
         )
 
-        map.addView(
-            text(
-                "Интерактивная карта будет подключена позже",
-                12,
-                muted,
-                false
-            ).apply {
-                setPadding(0, dp(10), 0, 0)
-                gravity = Gravity.CENTER
+        mapView.onCreate(savedInstanceState)
+
+        mapView.setOnTouchListener { view, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN,
+                MotionEvent.ACTION_MOVE ->
+                    view.parent.requestDisallowInterceptTouchEvent(true)
+
+                MotionEvent.ACTION_UP,
+                MotionEvent.ACTION_CANCEL ->
+                    view.parent.requestDisallowInterceptTouchEvent(false)
             }
-        )
+            false
+        }
+
+        mapView.getMapAsync { map ->
+            map.setStyle("https://tiles.openfreemap.org/styles/liberty") {
+                map.cameraPosition = CameraPosition.Builder()
+                    .target(LatLng(20.0, 0.0))
+                    .zoom(1.2)
+                    .build()
+            }
+        }
 
         // WTI PANEL
         val panel = LinearLayout(this).apply {
@@ -182,29 +181,18 @@ class MainActivity : Activity() {
             }
         )
 
-        panel.addView(
-            text("ИНДИКАТОР WTM", 11, accent, true)
-        )
+        panel.addView(text("ИНДИКАТОР WTM", 11, accent, true))
 
         score = text("—", 38, Color.WHITE, true)
-
         panel.addView(score)
 
-        scoreNote = text(
-            "Ожидает загрузки публикаций",
-            12,
-            muted,
-            false
-        )
-
+        scoreNote = text("Ожидает загрузки публикаций", 12, muted, false)
         panel.addView(scoreNote)
 
         panel.addView(
             text(
                 "Экспериментальный показатель новостного фона. Не является прогнозом войны.",
-                10,
-                muted,
-                false
+                10, muted, false
             ).apply {
                 setPadding(0, dp(10), 0, 0)
             }
@@ -263,7 +251,6 @@ class MainActivity : Activity() {
         root.addView(regionRow)
 
         regions.forEach { region ->
-
             val button = Button(this).apply {
                 text = region
                 textSize = 10f
@@ -300,9 +287,7 @@ class MainActivity : Activity() {
         root.addView(
             text(
                 "Источник: GDELT. Заголовки и ссылки принадлежат издателям. Данные могут быть неполными.",
-                10,
-                muted,
-                false
+                10, muted, false
             ).apply {
                 setPadding(0, dp(20), 0, dp(15))
             }
@@ -325,7 +310,6 @@ class MainActivity : Activity() {
 
         listOf("Обзор", "Аналитика", "События", "Настройки")
             .forEach { name ->
-
                 val item = TextView(this).apply {
                     text = name
                     textSize = 10f
@@ -348,9 +332,7 @@ class MainActivity : Activity() {
         status.text = "Загружаю новости…"
 
         worker.execute {
-
             try {
-
                 val query = URLEncoder.encode(
                     "(geopolitical OR diplomacy OR sanctions OR conflict OR security OR election)",
                     "UTF-8"
@@ -360,34 +342,27 @@ class MainActivity : Activity() {
                     "https://api.gdeltproject.org/api/v2/doc/doc?" +
                     "query=$query&mode=ArtList&maxrecords=50&format=json&sort=HybridRel"
 
-                val conn = URL(endpoint)
-                    .openConnection() as HttpURLConnection
+                val conn = URL(endpoint).openConnection() as HttpURLConnection
 
                 conn.connectTimeout = 15000
                 conn.readTimeout = 20000
                 conn.requestMethod = "GET"
 
-                conn.setRequestProperty(
-                    "User-Agent",
-                    "WTM-Android/0.1"
-                )
+                conn.setRequestProperty("User-Agent", "WTM-Android/0.1")
 
-                val body = conn.inputStream
-                    .bufferedReader()
-                    .use { it.readText() }
+                val body = conn.inputStream.bufferedReader().use {
+                    it.readText()
+                }
 
                 conn.disconnect()
 
-                val arr = JSONObject(body)
-                    .optJSONArray("articles")
+                val arr = JSONObject(body).optJSONArray("articles")
                     ?: throw Exception("Нет списка публикаций")
 
                 val items = mutableListOf<Event>()
 
                 for (i in 0 until arr.length()) {
-
                     val obj = arr.optJSONObject(i) ?: continue
-
                     val title = obj.optString("title").trim()
 
                     if (title.isBlank()) continue
@@ -418,41 +393,31 @@ class MainActivity : Activity() {
                 }
 
                 runOnUiThread {
-
                     allEvents = items
 
                     val tensionWords = items.count { it.tone > 0 }
-
                     val ratio =
                         if (items.isEmpty()) 0
                         else tensionWords * 100 / items.size
 
                     score.text = "$ratio / 100"
-
                     scoreNote.text =
                         "Доля публикаций с ключевыми словами о кризисах и безопасности"
 
-                    status.text =
-                        "Обновлено: ${items.size} публикаций"
-
+                    status.text = "Обновлено: ${items.size} публикаций"
                     renderEvents()
-
                     refreshButton.isEnabled = true
                 }
 
             } catch (e: Exception) {
-
                 runOnUiThread {
-
                     status.text = "Ошибка загрузки"
 
                     if (allEvents.isEmpty()) {
                         feed.addView(
                             text(
                                 "Пока нет данных.\n${e.message ?: "Ошибка сети"}",
-                                13,
-                                muted,
-                                false
+                                13, muted, false
                             )
                         )
                     }
@@ -464,53 +429,29 @@ class MainActivity : Activity() {
     }
 
     private fun renderEvents() {
-
         feed.removeAllViews()
 
         val shown =
-            if (selectedRegion == "Весь мир")
-                allEvents
-            else
-                allEvents.filter { it.region == selectedRegion }
+            if (selectedRegion == "Весь мир") allEvents
+            else allEvents.filter { it.region == selectedRegion }
 
         if (shown.isEmpty()) {
-
             feed.addView(
-                text(
-                    "Для этого региона публикаций пока нет.",
-                    13,
-                    muted,
-                    false
-                )
+                text("Для этого региона публикаций пока нет.", 13, muted, false)
             )
-
             return
         }
 
         shown.take(35).forEach { event ->
-
             val card = LinearLayout(this).apply {
-
                 orientation = LinearLayout.VERTICAL
-
-                setPadding(
-                    dp(14),
-                    dp(13),
-                    dp(14),
-                    dp(13)
-                )
-
+                setPadding(dp(14), dp(13), dp(14), dp(13))
                 background = rounded(panelColor, dp(13))
 
                 setOnClickListener {
-
                     if (event.url.startsWith("https://")) {
-
                         startActivity(
-                            android.content.Intent(
-                                android.content.Intent.ACTION_VIEW,
-                                android.net.Uri.parse(event.url)
-                            )
+                            Intent(Intent.ACTION_VIEW, Uri.parse(event.url))
                         )
                     }
                 }
@@ -526,9 +467,7 @@ class MainActivity : Activity() {
             card.addView(
                 text(
                     "${event.region.uppercase(Locale.getDefault())} • ${event.date} • ${event.source}",
-                    10,
-                    accent,
-                    true
+                    10, accent, true
                 )
             )
 
@@ -547,31 +486,27 @@ class MainActivity : Activity() {
     }
 
     private fun classifyRegion(s: String): String {
-
         val t = s.lowercase(Locale.ROOT)
 
         return when {
-
             listOf(
-                "europe", "ukraine", "russia",
-                "germany", "france", "poland",
-                "nato", "eu "
+                "europe", "ukraine", "russia", "germany",
+                "france", "poland", "nato", "eu "
             ).any { it in t } -> "Европа"
 
             listOf(
-                "iran", "israel", "gaza",
-                "syria", "iraq", "yemen",
-                "lebanon", "middle east"
+                "iran", "israel", "gaza", "syria",
+                "iraq", "yemen", "lebanon", "middle east"
             ).any { it in t } -> "Ближний Восток"
 
             listOf(
-                "china", "taiwan", "japan",
-                "korea", "india", "pakistan", "asia"
+                "china", "taiwan", "japan", "korea",
+                "india", "pakistan", "asia"
             ).any { it in t } -> "Азия"
 
             listOf(
-                "united states", "america",
-                "canada", "mexico", "brazil", "venezuela"
+                "united states", "america", "canada",
+                "mexico", "brazil", "venezuela"
             ).any { it in t } -> "Америка"
 
             listOf(
@@ -584,7 +519,6 @@ class MainActivity : Activity() {
     }
 
     private fun classifyTone(s: String): Int {
-
         val t = s.lowercase(Locale.ROOT)
 
         return if (
@@ -602,27 +536,18 @@ class MainActivity : Activity() {
         color: Int,
         bold: Boolean
     ): TextView {
-
         return TextView(this).apply {
-
             text = value
             textSize = size.toFloat()
             setTextColor(color)
 
             if (bold) {
-                typeface = Typeface.create(
-                    "sans-serif",
-                    Typeface.BOLD
-                )
+                typeface = Typeface.create("sans-serif", Typeface.BOLD)
             }
         }
     }
 
-    private fun rounded(
-        color: Int,
-        radius: Int
-    ): GradientDrawable {
-
+    private fun rounded(color: Int, radius: Int): GradientDrawable {
         return GradientDrawable().apply {
             setColor(color)
             cornerRadius = radius.toFloat()
@@ -633,7 +558,40 @@ class MainActivity : Activity() {
         return (value * resources.displayMetrics.density).toInt()
     }
 
+    override fun onStart() {
+        super.onStart()
+        if (::mapView.isInitialized) mapView.onStart()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (::mapView.isInitialized) mapView.onResume()
+    }
+
+    override fun onPause() {
+        if (::mapView.isInitialized) mapView.onPause()
+        super.onPause()
+    }
+
+    override fun onStop() {
+        if (::mapView.isInitialized) mapView.onStop()
+        super.onStop()
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        if (::mapView.isInitialized) mapView.onLowMemory()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        if (::mapView.isInitialized) {
+            mapView.onSaveInstanceState(outState)
+        }
+    }
+
     override fun onDestroy() {
+        if (::mapView.isInitialized) mapView.onDestroy()
         worker.shutdownNow()
         super.onDestroy()
     }
