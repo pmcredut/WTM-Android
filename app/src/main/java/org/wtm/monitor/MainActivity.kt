@@ -350,26 +350,23 @@ class MainActivity : Activity() {
 
                 conn.setRequestProperty("User-Agent", "WTM-Android/0.1")
 
+                val responseCode = conn.responseCode
+
+                val stream = if (responseCode in 200..299) {
+                    conn.inputStream
+                } else {
+                    conn.errorStream
+                }
+
+                val body = stream?.bufferedReader()?.use {
                     it.readText()
-}
+                } ?: ""
 
-conn.disconnect()val responseCode = conn.responseCode
+                conn.disconnect()
 
-val stream = if (responseCode in 200..299) {
-    conn.inputStream
-} else {
-    conn.errorStream
-}
-
-val body = stream?.bufferedReader()?.use {
-    it.readText()
-} ?: ""
-
-conn.disconnect()
-
-if (responseCode !in 200..299) {
-    throw Exception("GDELT HTTP $responseCode: ${body.take(200)}")
-}
+                if (responseCode !in 200..299) {
+                    throw Exception("GDELT HTTP $responseCode: ${body.take(200)}")
+                }
 
                 val arr = JSONObject(body).optJSONArray("articles")
                     ?: throw Exception("Нет списка публикаций")
