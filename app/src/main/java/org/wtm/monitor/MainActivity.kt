@@ -22,6 +22,7 @@ import android.widget.TextView
 import android.content.Intent
 import android.net.Uri
 import org.json.JSONObject
+import org.json.JSONArray
 import org.maplibre.android.MapLibre
 import org.maplibre.android.camera.CameraPosition
 import org.maplibre.android.geometry.LatLng
@@ -46,6 +47,13 @@ class MainActivity : Activity() {
 
     private var allEvents = mutableListOf<Event>()
     private var selectedRegion = "Весь мир"
+
+    private val cachePrefs by lazy {
+        getSharedPreferences("wtm_cache", MODE_PRIVATE)
+    }
+
+    private var nextGdeltAttemptAt = 0L
+    private var gdeltBackoffMs = 5 * 60 * 1000L
 
     private val bg = Color.rgb(9, 15, 26)
     private val panelColor = Color.rgb(19, 29, 45)
@@ -74,6 +82,14 @@ class MainActivity : Activity() {
 
         MapLibre.getInstance(this)
         buildUi(savedInstanceState)
+        loadSavedState()
+
+        if (allEvents.isNotEmpty()) {
+            updateScore()
+            status.text = "Сохранённые новости: ${allEvents.size}"
+            renderEvents()
+        }
+
         refresh()
     }
 
@@ -326,12 +342,82 @@ class MainActivity : Activity() {
             }
     }
 
+    private fun updateScore() {
+        val tensionWords = allEvents.count { it.tone > 0 }
+        val ratio = if (allEvents.isEmpty()) 0
+            else tensionWords * 100 / allEvents.size
+
+        score.text = "$ratio / 100"
+        scoreNote.text =
+            "Доля публикаций с ключевыми словами о кризисах и безопасности"
+    }
+
+    private fun saveEvents(items: List<Event>) {
+        val arr = JSONArray()
+
+        items.forEach { event ->
+            arr.put(JSONObject().apply {
+                put("title", event.title)
+                put("url", event.url)
+                put("source", event.source)
+                put("date", event.date)
+                put("region", event.region)
+                put("tone", event.tone)
+            })
+        }
+
+        cachePrefs.edit().putString("events", arr.toString()).apply()
+    }
+
+    private fun loadSavedState() {
+        nextGdeltAttemptAt =
+            cachePrefs.getLong("next_attempt", 0L)
+        gdeltBackoffMs =
+            cachePrefs.getLong("backoff", 5 * 60 * 1000L)
+
+        try {
+            val arr = JSONArray(
+                cachePrefs.getString("events", "[]")
+            )
+
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+
+                allEvents.add(
+                    Event(
+                        obj.optString("title"),
+                        obj.optString("url"),
+                        obj.optString("source"),
+                        obj.optString("date"),
+                        obj.optString("region"),
+                        obj.optInt("tone")
+                    )
+                )
+            }
+        } catch (_: Exception) {
+            allEvents.clear()
+        }
+    }
+
     private fun refresh() {
 
         refreshButton.isEnabled = false
         status.text = "Загружаю новости…"
 
         worker.execute {
+            val waitMs = nextGdeltAttemptAt - System.currentTimeMillis()
+
+            if (waitMs > 0) {
+                val minutes = (waitMs + 59999) / 60000
+
+                runOnUiThread {
+                    status.text =
+                        "GDELT временно ограничил запросы. Повтор примерно через $minutes мин."
+                    refreshButton.isEnabled = true
+                }
+                return@execute
+            }
+
             try {
                 val query = URLEncoder.encode(
                     "(geopolitical OR diplomacy OR sanctions OR conflict OR security OR election)",
@@ -362,7 +448,32 @@ class MainActivity : Activity() {
                     it.readText()
                 } ?: ""
 
+                val retryAfter = conn.getHeaderField("Retry-After")
                 conn.disconnect()
+
+                if (responseCode == 429) {
+                    val retrySeconds = retryAfter
+                        ?.trim()?.toLongOrNull()
+
+                    val delay = if (retrySeconds != null) {
+                        retrySeconds * 1000L
+                    } else {
+                        gdeltBackoffMs
+                    }
+
+                    nextGdeltAttemptAt =
+                        System.currentTimeMillis() + delay.coerceAtLeast(60000L)
+
+                    gdeltBackoffMs =
+                        (gdeltBackoffMs * 2).coerceAtMost(60 * 60 * 1000L)
+
+                    cachePrefs.edit()
+                        .putLong("next_attempt", nextGdeltAttemptAt)
+                        .putLong("backoff", gdeltBackoffMs)
+                        .apply()
+
+                    throw Exception("GDELT HTTP 429")
+                }
 
                 if (responseCode !in 200..299) {
                     throw Exception("GDELT HTTP $responseCode: ${body.take(200)}")
@@ -404,17 +515,18 @@ class MainActivity : Activity() {
                     )
                 }
 
+                saveEvents(items)
+                nextGdeltAttemptAt = 0L
+                gdeltBackoffMs = 5 * 60 * 1000L
+
+                cachePrefs.edit()
+                    .putLong("next_attempt", 0L)
+                    .putLong("backoff", gdeltBackoffMs)
+                    .apply()
+
                 runOnUiThread {
                     allEvents = items
-
-                    val tensionWords = items.count { it.tone > 0 }
-                    val ratio =
-                        if (items.isEmpty()) 0
-                        else tensionWords * 100 / items.size
-
-                    score.text = "$ratio / 100"
-                    scoreNote.text =
-                        "Доля публикаций с ключевыми словами о кризисах и безопасности"
+                    updateScore()
 
                     status.text = "Обновлено: ${items.size} публикаций"
                     renderEvents()
@@ -423,7 +535,11 @@ class MainActivity : Activity() {
 
             } catch (e: Exception) {
                 runOnUiThread {
-                    status.text = "Ошибка загрузки"
+                    status.text = if (e.message?.contains("HTTP 429") == true) {
+                        "GDELT ограничил запросы. Сохранили предыдущие новости."
+                    } else {
+                        "Ошибка загрузки: ${e.message ?: "ошибка сети"}"
+                    }
 
                     if (allEvents.isEmpty()) {
                         feed.addView(
