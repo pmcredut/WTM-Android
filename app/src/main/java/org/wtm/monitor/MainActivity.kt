@@ -23,6 +23,7 @@ import android.content.Intent
 import android.net.Uri
 import org.json.JSONObject
 import org.json.JSONArray
+import android.util.Xml
 import org.maplibre.android.MapLibre
 import org.maplibre.android.camera.CameraPosition
 import org.maplibre.android.geometry.LatLng
@@ -400,160 +401,194 @@ class MainActivity : Activity() {
     }
 
     private fun refresh() {
-
         refreshButton.isEnabled = false
         status.text = "Загружаю новости…"
 
         worker.execute {
+            val combined = mutableListOf<Event>()
+            val errors = mutableListOf<String>()
+            var gdeltUpdated = false
+            var unUpdated = false
+
+            // GDELT: respect its own persisted cooldown; RSS remains independent.
             val waitMs = nextGdeltAttemptAt - System.currentTimeMillis()
-
-            if (waitMs > 0) {
-                val minutes = (waitMs + 59999) / 60000
-
-                runOnUiThread {
-                    status.text =
-                        "GDELT временно ограничил запросы. Повтор примерно через $minutes мин."
-                    refreshButton.isEnabled = true
-                }
-                return@execute
-            }
-
-            try {
-                val query = URLEncoder.encode(
-                    "(geopolitical OR diplomacy OR sanctions OR conflict OR security OR election)",
-                    "UTF-8"
-                )
-
-                val endpoint =
-                    "https://api.gdeltproject.org/api/v2/doc/doc?" +
-                    "query=$query&mode=ArtList&maxrecords=50&format=json&sort=HybridRel"
-
-                val conn = URL(endpoint).openConnection() as HttpURLConnection
-
-                conn.connectTimeout = 15000
-                conn.readTimeout = 20000
-                conn.requestMethod = "GET"
-
-                conn.setRequestProperty("User-Agent", "WTM-Android/0.1")
-
-                val responseCode = conn.responseCode
-
-                val stream = if (responseCode in 200..299) {
-                    conn.inputStream
-                } else {
-                    conn.errorStream
-                }
-
-                val body = stream?.bufferedReader()?.use {
-                    it.readText()
-                } ?: ""
-
-                val retryAfter = conn.getHeaderField("Retry-After")
-                conn.disconnect()
-
-                if (responseCode == 429) {
-                    val retrySeconds = retryAfter
-                        ?.trim()?.toLongOrNull()
-
-                    val delay = if (retrySeconds != null) {
-                        retrySeconds * 1000L
-                    } else {
-                        gdeltBackoffMs
-                    }
-
-                    nextGdeltAttemptAt =
-                        System.currentTimeMillis() + delay.coerceAtLeast(60000L)
-
-                    gdeltBackoffMs =
-                        (gdeltBackoffMs * 2).coerceAtMost(60 * 60 * 1000L)
-
+            if (waitMs <= 0L) {
+                try {
+                    combined.addAll(fetchGdeltEvents())
+                    gdeltUpdated = true
+                    nextGdeltAttemptAt = 0L
+                    gdeltBackoffMs = 5 * 60 * 1000L
                     cachePrefs.edit()
-                        .putLong("next_attempt", nextGdeltAttemptAt)
+                        .putLong("next_attempt", 0L)
                         .putLong("backoff", gdeltBackoffMs)
                         .apply()
-
-                    throw Exception("GDELT HTTP 429")
+                } catch (e: Exception) {
+                    errors.add("GDELT: ${e.message ?: "ошибка"}")
                 }
+            } else {
+                val minutes = (waitMs + 59999L) / 60000L
+                errors.add("GDELT: пауза ещё примерно $minutes мин.")
+            }
 
-                if (responseCode !in 200..299) {
-                    throw Exception("GDELT HTTP $responseCode: ${body.take(200)}")
-                }
-
-                val arr = JSONObject(body).optJSONArray("articles")
-                    ?: throw Exception("Нет списка публикаций")
-
-                val items = mutableListOf<Event>()
-
-                for (i in 0 until arr.length()) {
-                    val obj = arr.optJSONObject(i) ?: continue
-                    val title = obj.optString("title").trim()
-
-                    if (title.isBlank()) continue
-
-                    val domain = obj.optString("domain", "Источник")
-                    val dateRaw = obj.optString("seendate", "")
-
-                    val date =
-                        if (dateRaw.length >= 8) dateRaw.take(8)
-                        else "Недавно"
-
-                    val region = classifyRegion(
-                        title + " " + obj.optString("sourcecountry")
-                    )
-
-                    val tone = classifyTone(title)
-
-                    items.add(
-                        Event(
-                            title,
-                            obj.optString("url"),
-                            domain,
-                            date,
-                            region,
-                            tone
-                        )
-                    )
-                }
-
-                saveEvents(items)
-                nextGdeltAttemptAt = 0L
-                gdeltBackoffMs = 5 * 60 * 1000L
-
-                cachePrefs.edit()
-                    .putLong("next_attempt", 0L)
-                    .putLong("backoff", gdeltBackoffMs)
-                    .apply()
-
-                runOnUiThread {
-                    allEvents = items
-                    updateScore()
-
-                    status.text = "Обновлено: ${items.size} публикаций"
-                    renderEvents()
-                    refreshButton.isEnabled = true
-                }
-
+            // UN News RSS is a separate source and is attempted even when GDELT is limited.
+            try {
+                combined.addAll(fetchUnNewsRss())
+                unUpdated = true
             } catch (e: Exception) {
-                runOnUiThread {
-                    status.text = if (e.message?.contains("HTTP 429") == true) {
-                        "GDELT ограничил запросы. Сохранили предыдущие новости."
+                errors.add("UN News: ${e.message ?: "ошибка"}")
+            }
+
+            val merged = if (combined.isNotEmpty()) {
+                val seen = HashSet<String>()
+                combined.filter { event ->
+                    val key = if (event.url.isNotBlank()) {
+                        event.url.trim().lowercase(Locale.ROOT)
                     } else {
-                        "Ошибка загрузки: ${e.message ?: "ошибка сети"}"
+                        event.title.trim().lowercase(Locale.ROOT)
                     }
-
-                    if (allEvents.isEmpty()) {
-                        feed.addView(
-                            text(
-                                "Пока нет данных.\n${e.message ?: "Ошибка сети"}",
-                                13, muted, false
-                            )
-                        )
-                    }
-
-                    refreshButton.isEnabled = true
+                    key.isNotBlank() && seen.add(key)
                 }
+            } else {
+                allEvents
+            }
+
+            if (combined.isNotEmpty()) {
+                saveEvents(merged)
+            }
+
+            runOnUiThread {
+                if (combined.isNotEmpty()) {
+                    allEvents = merged.toMutableList()
+                    updateScore()
+                    status.text = "Источники: ${if (gdeltUpdated) "GDELT " else ""}${if (unUpdated) "UN News" else ""} • ${allEvents.size} публикаций"
+                    renderEvents()
+                } else {
+                    status.text = if (errors.isEmpty()) "Новых публикаций нет" else errors.joinToString("; ")
+                    if (allEvents.isEmpty()) {
+                        feed.removeAllViews()
+                        feed.addView(text("Пока нет данных.\n${errors.joinToString("; ")}", 13, muted, false))
+                    }
+                }
+                refreshButton.isEnabled = true
             }
         }
+    }
+
+    private fun fetchGdeltEvents(): List<Event> {
+        val query = URLEncoder.encode(
+            "(geopolitical OR diplomacy OR sanctions OR conflict OR security OR election)",
+            "UTF-8"
+        )
+        val endpoint = "https://api.gdeltproject.org/api/v2/doc/doc?" +
+            "query=$query&mode=ArtList&maxrecords=50&format=json&sort=HybridRel"
+        val conn = URL(endpoint).openConnection() as HttpURLConnection
+        conn.connectTimeout = 15000
+        conn.readTimeout = 20000
+        conn.requestMethod = "GET"
+        conn.setRequestProperty("User-Agent", "WTM-Android/0.1")
+
+        val responseCode = conn.responseCode
+        val stream = if (responseCode in 200..299) conn.inputStream else conn.errorStream
+        val body = stream?.bufferedReader()?.use { it.readText() } ?: ""
+        val retryAfter = conn.getHeaderField("Retry-After")
+        conn.disconnect()
+
+        if (responseCode == 429) {
+            val retrySeconds = retryAfter?.trim()?.toLongOrNull()
+            val delay = if (retrySeconds != null) retrySeconds * 1000L else gdeltBackoffMs
+            nextGdeltAttemptAt = System.currentTimeMillis() + delay.coerceAtLeast(60000L)
+            gdeltBackoffMs = (gdeltBackoffMs * 2).coerceAtMost(60 * 60 * 1000L)
+            cachePrefs.edit()
+                .putLong("next_attempt", nextGdeltAttemptAt)
+                .putLong("backoff", gdeltBackoffMs)
+                .apply()
+            throw Exception("HTTP 429")
+        }
+        if (responseCode !in 200..299) throw Exception("HTTP $responseCode")
+
+        val arr = JSONObject(body).optJSONArray("articles")
+            ?: throw Exception("нет списка публикаций")
+        val items = mutableListOf<Event>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val title = obj.optString("title").trim()
+            if (title.isBlank()) continue
+            val dateRaw = obj.optString("seendate", "")
+            items.add(
+                Event(
+                    title,
+                    obj.optString("url"),
+                    obj.optString("domain", "GDELT"),
+                    if (dateRaw.length >= 8) dateRaw.take(8) else "Недавно",
+                    classifyRegion(title + " " + obj.optString("sourcecountry")),
+                    classifyTone(title)
+                )
+            )
+        }
+        return items
+    }
+
+    private fun fetchUnNewsRss(): List<Event> {
+        val url = URL("https://news.un.org/feed/subscribe/en/news/all/rss.xml")
+        val conn = url.openConnection() as HttpURLConnection
+        conn.connectTimeout = 15000
+        conn.readTimeout = 20000
+        conn.requestMethod = "GET"
+        conn.setRequestProperty("User-Agent", "WTM-Android/0.1")
+
+        if (conn.responseCode !in 200..299) {
+            val code = conn.responseCode
+            conn.disconnect()
+            throw Exception("HTTP $code")
+        }
+
+        val parser = Xml.newPullParser()
+        parser.setInput(conn.inputStream, "UTF-8")
+        val items = mutableListOf<Event>()
+        var inItem = false
+        var title = ""
+        var link = ""
+        var pubDate = ""
+        var event = parser.eventType
+
+        while (event != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) {
+            when (event) {
+                org.xmlpull.v1.XmlPullParser.START_TAG -> {
+                    when (parser.name.lowercase(Locale.ROOT)) {
+                        "item" -> {
+                            inItem = true
+                            title = ""
+                            link = ""
+                            pubDate = ""
+                        }
+                        "title" -> if (inItem) title = parser.nextText().trim()
+                        "link" -> if (inItem) link = parser.nextText().trim()
+                        "pubdate" -> if (inItem) pubDate = parser.nextText().trim()
+                    }
+                }
+                org.xmlpull.v1.XmlPullParser.END_TAG -> {
+                    if (parser.name.equals("item", ignoreCase = true) && inItem) {
+                        if (title.isNotBlank()) {
+                            val date = pubDate.take(16).ifBlank { "Недавно" }
+                            items.add(
+                                Event(
+                                    title,
+                                    link,
+                                    "UN News",
+                                    date,
+                                    classifyRegion(title),
+                                    classifyTone(title)
+                                )
+                            )
+                        }
+                        inItem = false
+                    }
+                }
+            }
+            event = parser.next()
+        }
+        conn.disconnect()
+        return items
     }
 
     private fun renderEvents() {
