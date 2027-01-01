@@ -23,6 +23,11 @@ import android.content.Intent
 import android.net.Uri
 import org.json.JSONObject
 import org.json.JSONArray
+import com.google.android.gms.tasks.Tasks
+import com.google.mlkit.nl.translate.TranslateLanguage
+import com.google.mlkit.nl.translate.Translation
+import com.google.mlkit.nl.translate.TranslatorOptions
+import com.google.mlkit.nl.translate.DownloadConditions
 import android.util.Xml
 import org.maplibre.android.MapLibre
 import org.maplibre.android.camera.CameraPosition
@@ -33,6 +38,7 @@ import java.net.URL
 import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 class MainActivity : Activity() {
 
@@ -67,7 +73,8 @@ class MainActivity : Activity() {
         val source: String,
         val date: String,
         val region: String,
-        val tone: Int
+        val tone: Int,
+        val translatedTitle: String? = null
     )
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -364,6 +371,7 @@ class MainActivity : Activity() {
                 put("date", event.date)
                 put("region", event.region)
                 put("tone", event.tone)
+                put("translatedTitle", event.translatedTitle ?: "")
             })
         }
 
@@ -391,12 +399,62 @@ class MainActivity : Activity() {
                         obj.optString("source"),
                         obj.optString("date"),
                         obj.optString("region"),
-                        obj.optInt("tone")
+                        obj.optInt("tone"),
+                        obj.optString("translatedTitle").takeIf { it.isNotBlank() }
                     )
                 )
             }
         } catch (_: Exception) {
             allEvents.clear()
+        }
+    }
+
+    // On-device English -> Russian translation. If the model is unavailable,
+    // original headlines remain visible and the app continues normally.
+    private fun translateEvents(items: List<Event>): List<Event> {
+        if (items.isEmpty()) return items
+
+        val options = TranslatorOptions.Builder()
+            .setSourceLanguage(TranslateLanguage.ENGLISH)
+            .setTargetLanguage(TranslateLanguage.RUSSIAN)
+            .build()
+        val translator = Translation.getClient(options)
+
+        return try {
+            val conditions = DownloadConditions.Builder()
+                .requireWifi()
+                .build()
+
+            Tasks.await(
+                translator.downloadModelIfNeeded(conditions),
+                90,
+                TimeUnit.SECONDS
+            )
+
+            items.mapIndexed { index, event ->
+                if (index >= 35 || !event.translatedTitle.isNullOrBlank()) {
+                    event
+                } else {
+                    try {
+                        val translated = Tasks.await(
+                            translator.translate(event.title),
+                            30,
+                            TimeUnit.SECONDS
+                        ).trim()
+                        if (translated.isNotBlank() && translated != event.title) {
+                            event.copy(translatedTitle = translated)
+                        } else {
+                            event
+                        }
+                    } catch (_: Exception) {
+                        event
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            items
+        } finally {
+            translator.close()
         }
     }
 
@@ -452,21 +510,30 @@ class MainActivity : Activity() {
                 allEvents
             }
 
-            if (combined.isNotEmpty()) {
-                saveEvents(merged)
+            // Translate new and cached headlines once; retain the originals.
+            val translatedEvents = translateEvents(merged)
+            if (translatedEvents.isNotEmpty()) {
+                saveEvents(translatedEvents)
             }
 
             runOnUiThread {
-                if (combined.isNotEmpty()) {
-                    allEvents = merged.toMutableList()
+                if (translatedEvents.isNotEmpty()) {
+                    allEvents = translatedEvents.toMutableList()
                     updateScore()
-                    status.text = "Источники: ${if (gdeltUpdated) "GDELT " else ""}${if (unUpdated) "UN News" else ""} • ${allEvents.size} публикаций"
+                    val translatedCount = allEvents.count {
+                        !it.translatedTitle.isNullOrBlank()
+                    }
+                    val sourceStatus = buildList {
+                        if (gdeltUpdated) add("GDELT")
+                        if (unUpdated) add("UN News")
+                    }.joinToString(" + ").ifBlank { "Кэш" }
+                    status.text = "$sourceStatus • ${allEvents.size} публикаций • перевод: $translatedCount"
                     renderEvents()
                 } else {
                     status.text = if (errors.isEmpty()) "Новых публикаций нет" else errors.joinToString("; ")
                     if (allEvents.isEmpty()) {
                         feed.removeAllViews()
-                        feed.addView(text("Пока нет данных.\n${errors.joinToString("; ")}", 13, muted, false))
+                        feed.addView(text("Пока нет данных.\\n${errors.joinToString("; ")}", 13, muted, false))
                     }
                 }
                 refreshButton.isEnabled = true
@@ -635,10 +702,18 @@ class MainActivity : Activity() {
             )
 
             card.addView(
-                text(event.title, 14, Color.WHITE, true).apply {
+                text(event.translatedTitle ?: event.title, 14, Color.WHITE, true).apply {
                     setPadding(0, dp(7), 0, 0)
                 }
             )
+
+            if (!event.translatedTitle.isNullOrBlank()) {
+                card.addView(
+                    text("Оригинал: ${event.title}", 11, muted, false).apply {
+                        setPadding(0, dp(6), 0, 0)
+                    }
+                )
+            }
 
             card.addView(
                 text("Открыть публикацию ↗", 11, accent, false).apply {
